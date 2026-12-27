@@ -1,0 +1,3 @@
+// Override these defaults in Signing.local.xcconfig to keep team details private.
+SLATE_BUNDLE_IDENTIFIER = io.slatetunnel.ios
+#include? "Signing.local.xcconfig"

@@ -1,0 +1,34 @@
+#!/bin/bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+output="$root/EngineArtifacts"
+if ! xcodebuild -version >/dev/null 2>&1 || ! xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
+    echo "Install full Xcode, open it once, and select it under Xcode Settings > Locations." >&2
+    exit 1
+fi
+if ! command -v go >/dev/null; then
+    echo "Install Go 1.26.3 or later from https://go.dev/dl/." >&2
+    exit 1
+fi
+
+# gomobile needs a work area in GOPATH. Use project-local tools and keep the
+# pinned gobind binary first on PATH.
+work="$root/.build/mobile"
+export GOPATH="$work"
+export GOMAXPROCS="${GOMAXPROCS:-2}"
+export GOCACHE="$work/cache"
+export CLANG_MODULE_CACHE_PATH="$work/clang-cache"
+export PATH="$work/bin:$PATH"
+mkdir -p "$work/bin" "$work/pkg/gomobile" "$output"
+temporary="$(mktemp -d "$output/.building.XXXXXX")"
+trap 'rm -rf "$temporary"' EXIT
+
+cd "$root/Engine"
+go build -mod=readonly -o "$work/bin/" golang.org/x/mobile/cmd/gobind golang.org/x/mobile/cmd/gomobile
+gomobile bind -target=ios,iossimulator -iosversion=17.0 -trimpath -ldflags="-s -w" \
+    -o "$temporary/SlateCore.xcframework" ./core
+
+rm -rf "$output/SlateCore.xcframework"
+mv "$temporary/SlateCore.xcframework" "$output/"
+echo "Built EngineArtifacts/SlateCore.xcframework"

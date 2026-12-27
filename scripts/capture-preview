@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+device="${1:-booted}"
+simctl="${SIMCTL:-$(xcrun --find simctl)}"
+work="$PWD/.build/screenshots"
+bundle="io.slatetunnel.screenshots"
+mkdir -p "$work"
+
+if [[ ! -d EngineArtifacts/SlateCore.xcframework ]]; then
+    ./scripts/build-engine
+fi
+
+echo "Building the simulator-only screenshot fixture..."
+if ! xcodebuild -project SlateTunnel.xcodeproj -scheme SlateTunnel \
+    -configuration Debug -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath "$work" -jobs 2 ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES \
+    SLATE_BUNDLE_IDENTIFIER="$bundle" SWIFT_ACTIVE_COMPILATION_CONDITIONS='DEBUG SLATE_SCREENSHOTS' \
+    build > "$work/build.log" 2>&1; then
+    tail -60 "$work/build.log" >&2
+    exit 1
+fi
+
+cleanup() {
+    "$simctl" uninstall "$device" "$bundle" || echo "Could not remove the screenshot fixture." >&2
+}
+"$simctl" install "$device" "$work/Build/Products/Debug-iphonesimulator/SlateTunnel.app"
+trap cleanup EXIT
+for screen in home import manual servers connecting connected disconnecting reconnecting edit delete invalid error dark-connected dark-edit; do
+    SIMCTL_CHILD_SLATE_SCREEN="$screen" "$simctl" launch --terminate-running-process "$device" "$bundle"
+    # Let SpringBoard finish the launch transition and SwiftUI present the editor sheet.
+    sleep "${CAPTURE_DELAY:-8}"
+    "$simctl" io "$device" screenshot --type=jpeg "$work/$screen.jpg"
+done
+echo "Review the captures in $work before copying them into Preview/."

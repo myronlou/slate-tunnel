@@ -1,0 +1,45 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+if [[ $# -gt 1 || (${1:-} != "" && ${1:-} != --build) ]]; then
+    echo "Usage: ./scripts/check [--build]" >&2
+    exit 2
+fi
+export GOMAXPROCS="${GOMAXPROCS:-2}"
+mkdir -p .build
+plutil -lint App/Info.plist App/PrivacyInfo.xcprivacy Shared/NetworkExtension.entitlements \
+    Tunnel/Info.plist SlateTunnel.xcodeproj/project.pbxproj
+./scripts/test-profiles
+./scripts/pack-preview
+(
+    cd Engine
+    go mod verify
+    go vet -mod=readonly ./...
+    go test -mod=readonly -race -count=1 -timeout=90s -coverprofile=../.build/coverage.out ./...
+)
+
+if [[ ${1:-} == --build ]]; then
+    ./scripts/build-engine
+    for target in iphoneos iphonesimulator; do
+        destination='generic/platform=iOS'
+        if [[ $target == iphonesimulator ]]; then
+            destination='generic/platform=iOS Simulator'
+        fi
+        work="$PWD/.build/check-$target"
+        log="$work.log"
+        if ! xcodebuild -project SlateTunnel.xcodeproj -scheme SlateTunnel -configuration Release \
+            -destination "$destination" -derivedDataPath "$work" -jobs 2 \
+            CODE_SIGNING_ALLOWED=NO build > "$log" 2>&1; then
+            tail -60 "$log" >&2
+            exit 1
+        fi
+        app="$work/Build/Products/Release-$target/SlateTunnel.app"
+        test -x "$app/SlateTunnel"
+        test -x "$app/PlugIns/PacketTunnel.appex/PacketTunnel"
+        test -f "$app/PrivacyInfo.xcprivacy"
+        test -f "$app/Fonts/Manrope.ttf"
+        test -f "$app/Fonts/SpaceGrotesk.ttf"
+        echo "Verified unsigned $target app and extension."
+    done
+fi

@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Make a portable, offline gallery using the original simulator JPEGs."""
+
+import base64
+from pathlib import Path
+import re
+
+root = Path(__file__).resolve().parent.parent
+gallery = root / "Preview"
+html = (gallery / "index.html").read_text(encoding="utf-8")
+files = re.findall(r'<img src="([a-z-]+\.jpg)"', html)
+if not files or len(files) != len(set(files)):
+    raise SystemExit("The gallery must reference each screenshot once.")
+if set(files) != {file.name for file in gallery.glob("*.jpg")}:
+    raise SystemExit("The gallery and screenshot files differ.")
+
+for name in files:
+    data = base64.b64encode((gallery / name).read_bytes()).decode("ascii")
+    html = html.replace(f'src="{name}"', f'src="data:image/jpeg;base64,{data}"')
+
+output = root / ".build" / "Slate-Tunnel-Preview.html"
+output.parent.mkdir(exist_ok=True)
+output.write_text(html, encoding="utf-8")
+print(f"Packed {len(files)} screens in {output}")
