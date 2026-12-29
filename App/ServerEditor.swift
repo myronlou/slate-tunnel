@@ -123,6 +123,10 @@ struct ServerEditor: View {
         .onChange(of: focus) { _, next in
             if next != nil { validation = nil }
         }
+        .onDisappear {
+            link = ""
+            password = ""
+        }
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
@@ -162,11 +166,26 @@ struct ServerEditor: View {
         .background(Palette.line.opacity(0.75), in: RoundedRectangle(cornerRadius: 15))
     }
 
+    // Keyboard paste and PasteButton must follow the same policy. Reject an
+    // oversized replacement completely so Save cannot submit an older secret.
+    private func secret(_ value: Binding<String>, limit: Int, label: String) -> Binding<String> {
+        Binding(get: { value.wrappedValue }, set: { replacement in
+            guard replacement.utf8.count <= limit else {
+                value.wrappedValue = ""
+                validation = "\(label) is too long. The field has been cleared."
+                return
+            }
+            value.wrappedValue = replacement
+            validation = nil
+        })
+    }
+
     private var importFields: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let key = secret($link, limit: ShadowsocksLink.maxLinkBytes, label: "Access key")
+        return VStack(alignment: .leading, spacing: 12) {
             Text("Access key").font(TypeStyle.strong)
             HStack(spacing: 8) {
-                SecureField("ss://", text: $link, prompt: Text("ss://").foregroundColor(Palette.muted))
+                SecureField("ss://", text: key, prompt: Text("ss://").foregroundColor(Palette.muted))
                     .focused($focus, equals: .link)
                     .font(TypeStyle.body)
                     .keyboardType(.URL)
@@ -177,11 +196,9 @@ struct ServerEditor: View {
                     .submitLabel(.done)
                     .onSubmit(submit)
                 PasteButton(payloadType: String.self) { items in
-                    if let pasted = items.first {
-                        link = pasted
-                        validation = nil
-                        focus = nil
-                    }
+                    guard mode == .link else { return }
+                    focus = nil
+                    key.wrappedValue = items.first ?? ""
                 }
                 .labelStyle(.titleAndIcon)
                 .buttonBorderShape(.roundedRectangle(radius: 9))
@@ -239,7 +256,8 @@ struct ServerEditor: View {
             .accessibilityValue(cipher.title)
         }
         field("Password", .password) {
-            SecureField("Server password", text: $password, prompt: Text("Server password").foregroundColor(Palette.muted))
+            SecureField("Server password", text: secret($password, limit: ServerProfile.maxPasswordBytes, label: "Password"),
+                        prompt: Text("Server password").foregroundColor(Palette.muted))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .privacySensitive()
@@ -280,8 +298,12 @@ struct ServerEditor: View {
                 try save(ServerProfile(id: id, name: name, host: host, port: port, cipher: cipher, password: password))
             }
             dismiss()
-        } catch {
+        } catch let error as ProfileError {
             validation = error.localizedDescription
+        } catch let error as TunnelFailure {
+            validation = error.message
+        } catch {
+            validation = ProfileKeychain.message(for: error) ?? "Could not save the server. Please try again."
         }
     }
 }

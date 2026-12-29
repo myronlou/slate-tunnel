@@ -20,7 +20,7 @@ For an optional localhost preview, run `docker compose up -d preview`, visit [12
 | Goal | What you need |
 | --- | --- |
 | See the screens | Download the source and open the local gallery. |
-| Test the interface | A Mac, full Xcode with an iOS simulator, and Go 1.26.3 or later. The simulator can edit profiles. Connect is disabled. |
+| Test the interface | A Mac, full Xcode with an iOS simulator, and Go 1.26.12 or later. The simulator can edit profiles. Connect is disabled. |
 | Test the VPN | An iPhone on iOS 17 or later, Developer Mode, a compatible server, and a development team able to sign both targets with Network Extensions. |
 | Publish on the App Store | Review the [VPN rules in guideline 5.4](https://developer.apple.com/app-store/review/guidelines/#vpn-apps), including organization enrollment, disclosures, and applicable territorial requirements. |
 
@@ -64,11 +64,16 @@ Select the **SlateTunnel** scheme and an iPhone simulator, then press **Run**. U
 
 Dynamic `ssconf://` keys, plugins, custom transport options, and Shadowsocks 2022 are unsupported. The relay currently limits each UDP payload to 16,317 bytes.
 
+New access keys and passwords are limited to 16 KiB each. Percent-encode `@` and `/` inside a plaintext link password. Encoded credentials and legacy Base64 links remain supported. Long, multiline or direction-altering labels fall back to the hostname.
+
 ## Traffic and privacy
 
-- Profiles and passwords are stored in the app and extension’s shared, device-only Keychain after first unlock. The selected profile ID is stored in app preferences. The iOS VPN configuration includes the server hostname and profile ID.
+See the [security review](Docs/Security.md) for fixed issues, regression coverage and remaining device checks.
+
+- The app and extension share a device-only Keychain item available after first unlock. App preferences store the selected profile ID. The iOS VPN configuration contains the hostname, profile ID and a revision ID. After upgrading or editing a server, connect once in Slate Tunnel to refresh VPN settings. The extension rejects outdated selections before forwarding packets.
+- The dashboard and server editor cover their contents when inactive to limit disclosure in the app switcher. The app reads pasted keys only on user action. Pasting a key does not remove it from the clipboard.
 - The extension resolves and probes the server before installing tunnel routes. This initial hostname lookup can use the current network’s DNS. It opens a TCP connection to the server without testing the password.
-- The extension requests IPv4 and IPv6 default routes and uses Cloudflare DNS at `1.1.1.1` and `1.0.0.1` through the tunnel. [iOS controls final routing](https://developer.apple.com/documentation/networkextension/routing-your-vpn-network-traffic). There is no kill switch. Traffic may use the regular network while disconnected or during a failure.
+- The extension requests IPv4 and IPv6 default routes and Cloudflare DNS at `1.1.1.1` and `1.0.0.1`. The VPN configuration enables `includeAllNetworks` to restrict Internet traffic during transitions and **asks iOS to keep local network traffic outside the tunnel**. [iOS also exempts certain system traffic](https://developer.apple.com/documentation/networkextension/routing-your-vpn-network-traffic). There is no always-on kill switch. Once disconnected, traffic can use the regular network.
 - The server operator can observe destinations and any application traffic that lacks its own encryption. Use a server you trust and keep using HTTPS. The app has no analytics or advertising SDK.
 - Never post real access keys, passwords, provisioning profiles, device identifiers, or unredacted logs in issues or commits. The included screenshots and tests use sample data.
 
@@ -85,18 +90,33 @@ The extension uses bounded flow pools, reserves capacity for DNS, batches packet
 ./scripts/check --build
 ```
 
-The first command validates project metadata, runs the Swift profile and connection state tests, packs the 14-screen gallery, verifies modules, and runs Go vet and the race detector. The second runs those checks again, rebuilds the engine, and verifies unsigned Release bundles for iPhone and simulator. Both commands use two Go workers by default. No Apple signing credentials are required.
+The first command validates project metadata, tests the Swift profile, Keychain record format, VPN settings, status and packet handling, packs the 14-screen gallery, verifies modules, and runs Go vet and the race detector. The second runs those checks again, rebuilds the engine, and verifies unsigned Release bundles for iPhone and simulator. Both commands use two Go workers by default. No Apple signing credentials are required.
 
 The encrypted tests start temporary echo peers on `127.0.0.1` and close them at completion. They do not connect to a production proxy or change the Mac’s routing. The tests exercise IPv4 and IPv6, DNS under load, fragmented datagrams, TCP half-close, malformed input, cancellation, and output failure.
 
 For screenshots, boot one simulator and run `./scripts/capture-preview`. The script installs an isolated fixture with simulated states, writes images to `.build/screenshots/`, then uninstalls the fixture. Shut down the simulator afterward. Run `./scripts/pack-preview` to produce a single offline HTML gallery under `.build/`.
+
+### Dependency advisories
+
+Run the optional [Go advisory check](https://go.dev/doc/security/vuln/) for the iOS engine, Mac tests and mobile build tools. It contacts Go’s public database by default.
+
+```sh
+mkdir -p .build/security-tools
+GOBIN="$PWD/.build/security-tools" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+PATH="$PWD/.build/security-tools:$PATH" ./scripts/check-advisories
+```
+
+For an offline scan, install the toolchain and scanner and cache the module dependencies first. Set `GOPROXY=off` and set `SLATE_VULN_DB` to a file URL for an unpacked [database snapshot](https://go.dev/doc/security/vuln/database).
+
+The scanner checks known Go advisories. Swift, iOS routing behavior, signing and the security of a chosen server require separate review. Keep raw Xcode logs and diagnostic captures private.
 
 ### Physical-device checklist
 
 - Compare the public IP before and after connecting with a server you control. Verify DNS, IPv4, IPv6, UDP, and ordinary HTTPS requests. Confirm the original route returns after disconnection.
 - Try an incorrect password, an unreachable host, and a server without UDP relay. Verify the failure symptoms and recovery. No authentication handshake is available at startup.
 - Cancel during startup and immediately reconnect. Switch between Wi-Fi and cellular, then test after sleep and unlock. The server IP is resolved at startup, so a change of address can require reconnecting.
-- Test profile changes and deletion while disconnected, including an external start from iOS Settings. Verify the extension can read the same Keychain entry as the app.
+- Disconnect and edit the last server you used. A start from iOS Settings should fail until the next in-app connection refreshes the record. Test deletion, rapid restart, and a locked-screen connection after the first unlock.
+- Confirm that neither the dashboard nor the editor reveals a server in the app switcher. Verify LAN routing separately from public Internet traffic and check for unintended Internet traffic during Wi-Fi to cellular transitions.
 - Before distributing any binary, review the archive’s privacy report, compiled dependencies, applicable notices, export requirements, and Apple’s current distribution terms. The app manifest declares its use of local user defaults. A full distribution review is still outstanding.
 
 ## Licensing

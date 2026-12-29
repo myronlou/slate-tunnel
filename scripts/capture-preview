@@ -18,7 +18,7 @@ if ! xcodebuild -project SlateTunnel.xcodeproj -scheme SlateTunnel \
     -derivedDataPath "$work" -jobs 2 ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES \
     SLATE_BUNDLE_IDENTIFIER="$bundle" SWIFT_ACTIVE_COMPILATION_CONDITIONS='DEBUG SLATE_SCREENSHOTS' \
     build > "$work/build.log" 2>&1; then
-    tail -60 "$work/build.log" >&2
+    echo "Xcode build failed. Review .build/screenshots/build.log locally for details." >&2
     exit 1
 fi
 
@@ -33,4 +33,4 @@ for screen in home import manual servers connecting connected disconnecting reco
     sleep "${CAPTURE_DELAY:-8}"
     "$simctl" io "$device" screenshot --type=jpeg "$work/$screen.jpg"
 done
-echo "Review the captures in $work before copying them into Preview/."
+echo "Review the captures in .build/screenshots before copying them into Preview/."

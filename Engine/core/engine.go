@@ -98,6 +98,7 @@ type Engine struct {
 	cancel  context.CancelFunc
 	device  *channel.Endpoint
 	stack   *stack.Stack
+	flows   *proxyFlows
 	once    sync.Once
 	inbound sync.Mutex
 }
@@ -136,7 +137,7 @@ func NewEngine(endpoint, cipher, password string) (*Engine, error) {
 		device.Close()
 		return nil, err
 	}
-	return &Engine{ctx: ctx, cancel: cancel, device: device, stack: ipStack}, nil
+	return &Engine{ctx: ctx, cancel: cancel, device: device, stack: ipStack, flows: handler}, nil
 }
 
 func (e *Engine) SendPacket(packet []byte) {
@@ -233,21 +234,28 @@ func appendPacket(batch []byte, packet *stack.PacketBuffer) []byte {
 
 func (e *Engine) Close() {
 	e.once.Do(func() {
+		// Late callbacks from the stack must never add a worker after Wait starts.
+		e.flows.admission.Lock()
 		e.cancel()
+		e.flows.admission.Unlock()
+
 		e.inbound.Lock()
-		defer e.inbound.Unlock()
 		e.stack.Destroy()
+		e.inbound.Unlock()
+		e.flows.workers.Wait()
 	})
 }
 
 type proxyFlows struct {
-	ctx      context.Context
-	stream   *shadowsocks.StreamDialer
-	packets  transport.UDPEndpoint
-	key      *shadowsocks.EncryptionKey
-	tcpSlots chan struct{}
-	udpSlots chan struct{}
-	dnsSlots chan struct{}
+	ctx       context.Context
+	stream    *shadowsocks.StreamDialer
+	packets   transport.UDPEndpoint
+	key       *shadowsocks.EncryptionKey
+	tcpSlots  chan struct{}
+	udpSlots  chan struct{}
+	dnsSlots  chan struct{}
+	admission sync.Mutex
+	workers   sync.WaitGroup
 }
 
 func (p *proxyFlows) HandleTCP(local adapter.TCPConn) {
@@ -284,23 +292,34 @@ func (p *proxyFlows) HandleUDP(local adapter.UDPConn) {
 	})
 }
 
-func (p *proxyFlows) forward(local net.Conn, slots chan struct{}, handle func()) {
+func (p *proxyFlows) admit(slots chan struct{}) bool {
+	p.admission.Lock()
+	defer p.admission.Unlock()
 	if p.ctx.Err() != nil {
-		_ = local.Close()
-		return
+		return false
 	}
 	select {
 	case slots <- struct{}{}:
-		go func() {
-			defer func() { <-slots }()
-			defer local.Close()
-			stop := context.AfterFunc(p.ctx, func() { _ = local.Close() })
-			defer stop()
-			handle()
-		}()
+		p.workers.Add(1)
+		return true
 	default:
-		_ = local.Close()
+		return false
 	}
+}
+
+func (p *proxyFlows) forward(local net.Conn, slots chan struct{}, handle func()) {
+	if !p.admit(slots) {
+		_ = local.Close()
+		return
+	}
+	go func() {
+		defer p.workers.Done()
+		defer func() { <-slots }()
+		defer local.Close()
+		stop := context.AfterFunc(p.ctx, func() { _ = local.Close() })
+		defer stop()
+		handle()
+	}()
 }
 
 func relayStream(local net.Conn, remote transport.StreamConn) {
@@ -339,14 +358,20 @@ func relayDatagrams(local, remote net.Conn, target *net.UDPAddr, key *shadowsock
 	if remote.SetReadDeadline(started.Add(idle)) != nil {
 		return
 	}
-	// One read deadline controls the lifetime of both directions. Packet
-	// handling records activity without resetting either socket's timers.
+	// Either reader may exit while the other direction is blocked writing
+	// to that same socket. Close both before waiting for the worker.
+	stop := sync.OnceFunc(func() {
+		_ = remote.Close()
+		_ = local.Close()
+	})
+	// The remote read deadline controls idle expiry in both directions.
+	// Activity updates do not require a timer reset on every datagram.
 	var lastSent atomic.Int64
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer local.Close()
-		var lastReceived time.Duration
+		defer stop()
+		var lastReceived, writeDeadline time.Duration
 		var buffer [udpPacketSize]byte
 		for {
 			n, err := remote.Read(buffer[:])
@@ -377,6 +402,15 @@ func relayDatagrams(local, remote net.Conn, target *net.UDPAddr, key *shadowsock
 			if len(payload) > maxUDPPayload || !matchesDatagramSource(source, target) {
 				continue
 			}
+			// While blocked writing into the stack we aren't reading the
+			// remote socket, so its read deadline can't interrupt this send.
+			// Arm lazily and amortize refreshes over bursts of replies.
+			if now := time.Since(started); writeDeadline-now <= idle/2 {
+				writeDeadline = now + idle
+				if local.SetWriteDeadline(started.Add(writeDeadline)) != nil {
+					return
+				}
+			}
 			if _, err := local.Write(payload); err != nil {
 				return
 			}
@@ -404,7 +438,7 @@ func relayDatagrams(local, remote net.Conn, target *net.UDPAddr, key *shadowsock
 		}
 		lastSent.Store(int64(time.Since(started)))
 	}
-	_ = remote.Close()
+	stop()
 	<-done
 }
 

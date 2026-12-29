@@ -1,6 +1,6 @@
 module slate-tunnel.local/engine
 
-go 1.26.3
+go 1.26.12
 
 require (
 	github.com/google/gopacket v1.1.19
@@ -13,7 +13,7 @@ require (
 require (
 	github.com/google/btree v1.1.3 // indirect
 	github.com/riobard/go-bloom v0.0.0-20200614022211-cdc8013cb5b3 // indirect
-	golang.org/x/crypto v0.53.0 // indirect
+	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/exp v0.0.0-20260611194520-c48552f49976 // indirect
 	golang.org/x/mobile v0.0.0-20261117202452-47699113848a // indirect
 	golang.org/x/mod v0.43.0 // indirect

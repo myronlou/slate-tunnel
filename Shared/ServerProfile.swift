@@ -20,7 +20,13 @@ enum ShadowsocksCipher: String, Codable, CaseIterable, Identifiable {
 }
 
 struct ServerProfile: Codable, Equatable, Identifiable {
+    static let maxPasswordBytes = 16 * 1024
+    static let maxNameBytes = 256
+
     let id: UUID
+    // A Settings-initiated connection must refer to the exact version that
+    // the user connected to in the app. Never put credentials in preferences.
+    private(set) var revision: UUID
     let name: String
     let host: String
     let port: UInt16
@@ -37,11 +43,21 @@ struct ServerProfile: Codable, Equatable, Identifiable {
             host: fields.decode(String.self, forKey: .host),
             port: String(fields.decode(UInt16.self, forKey: .port)),
             cipher: fields.decode(ShadowsocksCipher.self, forKey: .cipher),
-            password: fields.decode(String.self, forKey: .password)
+            storedPassword: fields.decode(String.self, forKey: .password)
         )
+        // Older records have only an ID. Both processes must derive the same
+        // value until the next edit, even when reading them independently.
+        revision = try fields.decodeIfPresent(UUID.self, forKey: .revision) ?? id
     }
 
     init(id: UUID = UUID(), name: String, host: String, port: String, cipher: ShadowsocksCipher, password: String) throws {
+        // Apply the new size limit on entry. One older, longer password must
+        // not make every profile in the shared Keychain item unreadable.
+        guard password.utf8.count <= Self.maxPasswordBytes else { throw ProfileError.invalidPassword }
+        try self.init(id: id, name: name, host: host, port: port, cipher: cipher, storedPassword: password)
+    }
+
+    private init(id: UUID, name: String, host: String, port: String, cipher: ShadowsocksCipher, storedPassword password: String) throws {
         let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let bareHost = normalizedHost.hasPrefix("[") && normalizedHost.hasSuffix("]")
             ? String(normalizedHost.dropFirst().dropLast())
@@ -55,17 +71,33 @@ struct ServerProfile: Codable, Equatable, Identifiable {
             throw ProfileError.invalidPort
         }
         guard !password.isEmpty, !password.utf8.contains(0) else { throw ProfileError.invalidPassword }
-        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
         self.id = id
-        self.name = label.isEmpty ? bareHost : label
+        self.revision = UUID()
+        self.name = Self.displayName(name, fallback: bareHost)
         self.host = bareHost
         self.port = portNumber
         self.cipher = cipher
         self.password = password
     }
 
+    // Labels appear beside the real endpoint and in sensitive confirmation
+    // prompts. Preserve Unicode names and emoji without allowing line breaks
+    // or explicit directional controls to change how that text is presented.
+    private static func displayName(_ name: String, fallback: String) -> String {
+        guard name.utf8.count <= maxNameBytes else { return fallback }
+        for scalar in name.unicodeScalars {
+            if scalar.properties.isBidiControl { return fallback }
+            switch scalar.properties.generalCategory {
+            case .control, .lineSeparator, .paragraphSeparator: return fallback
+            default: continue
+            }
+        }
+        let label = name.trimmingCharacters(in: .whitespaces)
+        return label.isEmpty ? fallback : label
+    }
+
     private static func validHost(_ host: String) -> Bool {
-        guard !host.isEmpty, !host.utf8.contains(0) else { return false }
+        guard !host.isEmpty, host.utf8.count <= 254, !host.utf8.contains(0) else { return false }
         if host.contains(":") {
             var address = in6_addr()
             return inet_pton(AF_INET6, host, &address) == 1
@@ -108,8 +140,10 @@ enum ProfileError: LocalizedError {
 }
 
 enum ShadowsocksLink {
+    static let maxLinkBytes = 16 * 1024
+
     static func parse(_ input: String) throws -> ServerProfile {
-        guard input.utf8.count <= 16 * 1024 else { throw ProfileError.invalidLink }
+        guard input.utf8.count <= maxLinkBytes else { throw ProfileError.invalidLink }
         let link = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if link.lowercased().hasPrefix("ssconf://") { throw ProfileError.dynamicLink }
         guard link.lowercased().hasPrefix("ss://") else { throw ProfileError.invalidLink }
@@ -130,6 +164,11 @@ enum ShadowsocksLink {
         let method: String
         let password: String
         if !isLegacy, let colon = userInfo.firstIndex(of: ":") {
+            // These delimiters must be escaped in plaintext userinfo. A
+            // standard Base64 credential, however, may contain a raw slash.
+            guard !userInfo.utf8.contains(UInt8(ascii: "@")), !userInfo.utf8.contains(UInt8(ascii: "/")) else {
+                throw ProfileError.invalidLink
+            }
             method = try decodePercent(userInfo[..<colon])
             password = try decodePercent(userInfo[userInfo.index(after: colon)...])
         } else {

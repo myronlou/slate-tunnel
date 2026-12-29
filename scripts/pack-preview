@@ -7,7 +7,18 @@ import re
 
 root = Path(__file__).resolve().parent.parent
 gallery = root / "Preview"
-html = (gallery / "index.html").read_text(encoding="utf-8")
+if gallery.is_symlink() or not gallery.is_dir():
+    raise SystemExit("Preview must be a regular directory.")
+
+
+def gallery_file(name):
+    path = gallery / name
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"Preview/{name} must be a regular file.")
+    return path
+
+
+html = gallery_file("index.html").read_text(encoding="utf-8")
 files = re.findall(r'<img src="([a-z-]+\.jpg)"', html)
 if not files or len(files) != len(set(files)):
     raise SystemExit("The gallery must reference each screenshot once.")
@@ -15,10 +26,12 @@ if set(files) != {file.name for file in gallery.glob("*.jpg")}:
     raise SystemExit("The gallery and screenshot files differ.")
 
 for name in files:
-    data = base64.b64encode((gallery / name).read_bytes()).decode("ascii")
+    data = base64.b64encode(gallery_file(name).read_bytes()).decode("ascii")
     html = html.replace(f'src="{name}"', f'src="data:image/jpeg;base64,{data}"')
 
 output = root / ".build" / "Slate-Tunnel-Preview.html"
+if output.parent.is_symlink() or output.is_symlink():
+    raise SystemExit("Refusing to write the gallery through a symlink.")
 output.parent.mkdir(exist_ok=True)
 output.write_text(html, encoding="utf-8")
-print(f"Packed {len(files)} screens in {output}")
+print(f"Packed {len(files)} screens in {output.relative_to(root)}")

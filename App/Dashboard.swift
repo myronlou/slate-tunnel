@@ -5,7 +5,7 @@ struct Dashboard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var editor: ServerEditor.Route?
-    @State private var pendingDeletion: ServerProfile?
+    @State private var pendingDeletion: UUID?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -36,8 +36,10 @@ struct Dashboard: View {
         .foregroundStyle(Palette.ink)
         .tint(Palette.link)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: model.status)
+        .modifier(PrivacyCover())
         .sheet(item: $editor) { route in
             ServerEditor(route: route, save: model.save)
+                .modifier(PrivacyCover())
                 #if SLATE_SCREENSHOTS && targetEnvironment(simulator)
                 .allowsHitTesting(false)
                 #endif
@@ -60,16 +62,16 @@ struct Dashboard: View {
             ),
             titleVisibility: .visible,
             presenting: pendingDeletion
-        ) { profile in
-            Button("Delete \(profile.name)", role: .destructive) {
+        ) { id in
+            Button("Delete server", role: .destructive) {
                 pendingDeletion = nil
-                Task { await model.delete(profile.id) }
+                Task { await model.delete(id) }
             }
         }
         #if SLATE_SCREENSHOTS && targetEnvironment(simulator)
         .onAppear {
             editor = model.screenshotEditor
-            pendingDeletion = model.screenshotDeletion
+            pendingDeletion = model.screenshotDeletion?.id
         }
         #endif
     }
@@ -130,7 +132,11 @@ struct Dashboard: View {
     private var connectionPanel: some View {
         VStack(spacing: 21) {
             TunnelDiagram(status: model.status, reduceMotion: reduceMotion)
-            if let profile = model.displayedProfile {
+            if model.status == .unknown {
+                Text("Check VPN status in Settings or try again.")
+                    .font(TypeStyle.strong)
+                    .multilineTextAlignment(.center)
+            } else if let profile = model.displayedProfile {
                 summary(for: profile)
             } else if model.status != .disconnected {
                 Text("Active server details are unavailable.")
@@ -153,6 +159,17 @@ struct Dashboard: View {
                     .font(TypeStyle.strong)
             }
             primaryAction
+            if model.status == .unknown, model.canStopUnverified {
+                Button("Disconnect", action: model.disconnect)
+                    .buttonStyle(ActionButtonStyle(secondary: true))
+                    .disabled(model.working)
+            }
+            if model.status == .connected {
+                Text("Tunnel active. Server access hasn’t been verified.")
+                    .font(TypeStyle.detail)
+                    .foregroundStyle(Palette.muted)
+                    .multilineTextAlignment(.center)
+            }
         }
         .padding(20)
         .portalPanel()
@@ -187,10 +204,11 @@ struct Dashboard: View {
 
     private var primaryTitle: String {
         switch model.status {
+        case .unknown: "Retry"
         case .connected: "Disconnect"
         case .connecting, .reconnecting: "Cancel"
         case .disconnecting: "Disconnecting…"
-        case .disconnected: model.selectedProfile == nil ? "Add server" : "Connect"
+        case .disconnected: !model.profilesAvailable ? "Retry" : model.selectedProfile == nil ? "Add server" : "Connect"
         }
     }
 
@@ -204,13 +222,18 @@ struct Dashboard: View {
 
     private var primaryAction: some View {
         let ready = model.status == .disconnected
-        let adding = ready && model.selectedProfile == nil
+        let retrying = model.status == .unknown || (ready && !model.profilesAvailable)
+        let adding = ready && !retrying && model.selectedProfile == nil
         let disabled = model.working || model.status == .disconnecting
-            || (ready && !model.profilesAvailable) || (ready && !adding && !showsConnectButtonEnabled)
+            || (ready && !retrying && !adding && !showsConnectButtonEnabled)
         return Button {
             switch model.status {
+            case .unknown:
+                Task { await model.refresh() }
             case .disconnected:
-                if adding {
+                if retrying {
+                    Task { await model.refresh() }
+                } else if adding {
                     editor = .add
                 } else {
                     Task { await model.connect() }
@@ -222,7 +245,9 @@ struct Dashboard: View {
             }
         } label: {
             HStack(spacing: 9) {
-                if model.status != .disconnecting {
+                if retrying {
+                    Image(systemName: "arrow.clockwise").accessibilityHidden(true)
+                } else if model.status != .disconnecting {
                     Image(systemName: adding ? "plus" : model.status.isTransition ? "xmark" : "power")
                         .font(.body.weight(.semibold))
                         .accessibilityHidden(true)
@@ -230,7 +255,7 @@ struct Dashboard: View {
                 Text(primaryTitle)
             }
         }
-        .buttonStyle(ActionButtonStyle(secondary: !ready))
+        .buttonStyle(ActionButtonStyle(secondary: !ready && model.status != .unknown))
         .disabled(disabled)
     }
 
@@ -275,7 +300,7 @@ struct Dashboard: View {
             }
             if model.status != .disconnected {
                 Rule()
-                Text(model.status.isTransition ? "Server selection is temporarily locked." : "Disconnect to change servers.")
+                Text(model.status == .connected ? "Disconnect to change servers." : "Server selection is temporarily locked.")
                     .font(TypeStyle.detail)
                     .foregroundStyle(Palette.muted)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -319,7 +344,7 @@ struct Dashboard: View {
                     .disabled(!model.canEditProfiles)
                 Menu {
                     Button("Edit server", systemImage: "pencil") { editor = .edit(profile) }
-                    Button("Delete server", systemImage: "trash", role: .destructive) { pendingDeletion = profile }
+                    Button("Delete server", systemImage: "trash", role: .destructive) { pendingDeletion = profile.id }
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.body.weight(.semibold))
@@ -341,6 +366,27 @@ struct Dashboard: View {
                     .allowsHitTesting(false)
             }
         }
+    }
+}
+
+// Sheets have their own presentation layer. Cover each layer before the
+// system takes a background snapshot, without dismissing an in-progress edit.
+private struct PrivacyCover: ViewModifier {
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        let covered = scenePhase != .active
+        content
+            .accessibilityHidden(covered)
+            .allowsHitTesting(!covered)
+            .overlay {
+                if covered {
+                    Palette.canvas.ignoresSafeArea()
+                        .accessibilityHidden(true)
+                        .transition(.identity)
+                }
+            }
+            .animation(nil, value: covered)
     }
 }
 

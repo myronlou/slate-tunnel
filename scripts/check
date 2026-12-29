@@ -6,6 +6,7 @@ if [[ $# -gt 1 || (${1:-} != "" && ${1:-} != --build) ]]; then
     echo "Usage: ./scripts/check [--build]" >&2
     exit 2
 fi
+export GOWORK=off
 export GOMAXPROCS="${GOMAXPROCS:-2}"
 mkdir -p .build
 plutil -lint App/Info.plist App/PrivacyInfo.xcprivacy Shared/NetworkExtension.entitlements \
@@ -27,11 +28,11 @@ if [[ ${1:-} == --build ]]; then
             destination='generic/platform=iOS Simulator'
         fi
         work="$PWD/.build/check-$target"
-        log="$work.log"
+        log=".build/check-$target.log"
         if ! xcodebuild -project SlateTunnel.xcodeproj -scheme SlateTunnel -configuration Release \
             -destination "$destination" -derivedDataPath "$work" -jobs 2 \
             CODE_SIGNING_ALLOWED=NO build > "$log" 2>&1; then
-            tail -60 "$log" >&2
+            echo "Xcode build failed. Review $log locally for details." >&2
             exit 1
         fi
         app="$work/Build/Products/Release-$target/SlateTunnel.app"

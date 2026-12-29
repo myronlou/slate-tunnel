@@ -6,11 +6,53 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shadowsocks/go-shadowsocks2/socks"
 	"golang.getoutline.org/sdk/transport/shadowsocks"
 )
+
+func TestDatagramShutdownUnblocksWrites(t *testing.T) {
+	for _, direction := range []string{"outbound", "inbound"} {
+		t.Run(direction, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, client := net.Pipe()
+				defer client.Close()
+				remote, peer := net.Pipe()
+				defer peer.Close()
+				key := testEncryptionKey(t, testCipher)
+				target := &net.UDPAddr{IP: targetIP, Port: 443}
+				const idle = time.Minute
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					relayDatagrams(local, remote, target, key, idle)
+				}()
+
+				// Leave the destination unread so the relay blocks in Write.
+				if direction == "outbound" {
+					if _, err := client.Write(request); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					packet := encryptedTestDatagram(t, key, socks.ParseAddr(target.String()), request)
+					if _, err := peer.Write(packet); err != nil {
+						t.Fatal(err)
+					}
+				}
+				synctest.Wait()
+				time.Sleep(idle + time.Second) // No external interruption of the blocked relay.
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Fatal("relay failed to join both directions after idle expiry")
+				}
+			})
+		})
+	}
+}
 
 func TestDatagramIdleDeadline(t *testing.T) {
 	for _, direction := range []string{"outbound", "inbound"} {

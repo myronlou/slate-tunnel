@@ -6,5 +6,8 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/slate-profiles.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 xcrun --sdk macosx swiftc -module-cache-path "$work/cache" \
     "$root/Shared/ServerProfile.swift" "$root/Shared/ProfileKeychain.swift" \
-    "$root/App/VPNModel.swift" "$root/Tests/ProfileSmoke.swift" -o "$work/test-profiles"
+    "$root/Shared/TunnelConfiguration.swift" "$root/Tunnel/PacketBatch.swift" \
+    "$root/App/VPNModel.swift" "$root/Tests/ProfileSmoke.swift" \
+    "$root/Tests/KeychainChecks.swift" "$root/Tests/PacketBatchChecks.swift" \
+    "$root/Tests/ConfigurationChecks.swift" -o "$work/test-profiles"
 "$work/test-profiles"

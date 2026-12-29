@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/../Engine"
+export GOWORK=off
+export GOMAXPROCS="${GOMAXPROCS:-2}"
+if ! command -v govulncheck >/dev/null; then
+    echo 'Install govulncheck and add it to PATH. See the README.' >&2
+    exit 1
+fi
+
+# A file URL can point at an unpacked copy of the Go advisory database.
+db="${SLATE_VULN_DB:-https://vuln.go.dev}"
+echo "Checking the iPhone tunnel engine"
+GOOS=ios GOARCH=arm64 CGO_ENABLED=1 govulncheck -db "$db" -show version ./...
+echo "Checking the host test suite"
+govulncheck -db "$db" -test ./...
+echo "Checking the pinned mobile build tools"
+govulncheck -db "$db" golang.org/x/mobile/cmd/gobind golang.org/x/mobile/cmd/gomobile

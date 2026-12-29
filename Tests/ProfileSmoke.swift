@@ -32,7 +32,7 @@ struct ProfileSmoke {
         precondition(escaped.password == "p@ss:/?#" && escaped.host == "edge.example.")
         let numeric = try ShadowsocksLink.parse("ss://aes-256-gcm:test@192.0.2.1:65535")
         precondition(numeric.host == "192.0.2.1")
-        // Persisted profiles have to pass the same checks as a new profile.
+        // Persisted profiles still require a valid endpoint.
         let invalidRecord = String(decoding: encoded, as: UTF8.self)
             .replacingOccurrences(of: "2001:db8::1", with: "300.1.1.1")
         do {
@@ -60,8 +60,50 @@ struct ProfileSmoke {
         expect(.invalidLink, when: "ss://" + String(repeating: "a", count: 20_000))
         expect(.invalidPassword, when: "ss://aes-128-gcm:@example.com:443")
         expect(.invalidPassword, when: "ss://aes-128-gcm:%00@example.com:443")
+        try checkProfileInputs()
         checkTransitions()
-        print("Shadowsocks profile and VPN state checks passed.")
+        try KeychainChecks.run()
+        try ConfigurationChecks.run()
+        PacketBatchChecks.run()
+        print("Shadowsocks profile, Keychain format, VPN settings, state and packet checks passed.")
+    }
+
+    private static func checkProfileInputs() throws {
+        expect(.invalidLink, when: "ss://aes-128-gcm:p@ss@edge.example:443")
+        expect(.invalidLink, when: "ss://aes-128-gcm:p/ss@edge.example:443")
+        let base64 = Data("aes-128-gcm:ab?".utf8).base64EncodedString()
+        let withSlash = try ShadowsocksLink.parse("ss://\(base64)@edge.example:443")
+        precondition(base64.contains("/") && withSlash.password == "ab?")
+
+        let prefix = "ss://aes-256-gcm:test@edge.example:443#"
+        for suffix in ["A%0AB", "A%00B", "%E2%80%AEName", "A%E2%80%A8B", "%E2%81%A6Name"] {
+            let imported = try ShadowsocksLink.parse(prefix + suffix)
+            precondition(imported.name == imported.host)
+        }
+        let unicodeName = "東京 👩🏽‍💻 القاهرة"
+        let profile = try ShadowsocksLink.parse(prefix + unicodeName)
+        precondition(profile.name == unicodeName)
+        let oversizedName = String(repeating: "é", count: ServerProfile.maxNameBytes / 2 + 1)
+        for name in ["a\tb", "a\u{85}b", "a\u{2029}b", "a\u{200e}b", oversizedName] {
+            let manual = try ServerProfile(name: name, host: profile.host, port: "443", cipher: .aes256, password: "test")
+            precondition(manual.name == manual.host)
+        }
+
+        let limit = String(repeating: "é", count: ServerProfile.maxPasswordBytes / 2)
+        let full = try ServerProfile(name: "", host: profile.host, port: "443", cipher: .aes256, password: limit)
+        precondition(full.password == limit)
+        do {
+            _ = try ServerProfile(name: "", host: profile.host, port: "443", cipher: .aes256, password: limit + "x")
+            preconditionFailure("Oversized manual password was accepted")
+        } catch ProfileError.invalidPassword { }
+
+        // A previous app release accepted longer manual passwords and arbitrary labels.
+        var oldRecord = try JSONSerialization.jsonObject(with: JSONEncoder().encode(profile)) as! [String: Any]
+        oldRecord["password"] = limit + "x"
+        oldRecord["name"] = "old\u{202e}name"
+        let data = try JSONSerialization.data(withJSONObject: [oldRecord])
+        let stored = try JSONDecoder().decode([ServerProfile].self, from: data)[0]
+        precondition(stored.name == stored.host && stored.password == limit + "x")
     }
 
     @MainActor private static func checkTransitions() {

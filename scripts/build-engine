@@ -8,13 +8,14 @@ if ! xcodebuild -version >/dev/null 2>&1 || ! xcrun --sdk iphoneos --show-sdk-pa
     exit 1
 fi
 if ! command -v go >/dev/null; then
-    echo "Install Go 1.26.3 or later from https://go.dev/dl/." >&2
+    echo "Install Go 1.26.12 or later from https://go.dev/dl/." >&2
     exit 1
 fi
 
 # gomobile needs a work area in GOPATH. Use project-local tools and keep the
 # pinned gobind binary first on PATH.
 work="$root/.build/mobile"
+export GOWORK=off
 export GOPATH="$work"
 export GOMAXPROCS="${GOMAXPROCS:-2}"
 export GOCACHE="$work/cache"
@@ -25,6 +26,8 @@ temporary="$(mktemp -d "$output/.building.XXXXXX")"
 trap 'rm -rf "$temporary"' EXIT
 
 cd "$root/Engine"
+# Verify this build's module cache, which can differ from the caller's.
+go mod verify
 go build -mod=readonly -o "$work/bin/" golang.org/x/mobile/cmd/gobind golang.org/x/mobile/cmd/gomobile
 gomobile bind -target=ios,iossimulator -iosversion=17.0 -trimpath -ldflags="-s -w" \
     -o "$temporary/SlateCore.xcframework" ./core

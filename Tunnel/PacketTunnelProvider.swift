@@ -14,7 +14,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // Accessed only on the input queue, including read rearming.
     private var readerEngine: CoreEngine?
-    private var readPending = false
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         control.async { [self] in
@@ -22,21 +21,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(TunnelFailure.busy)
                 return
             }
-            guard let configuration = self.protocolConfiguration as? NETunnelProviderProtocol,
-                  let storedID = configuration.providerConfiguration?[ProfileKeychain.profileIDKey] as? String,
-                  let id = UUID(uuidString: storedID) else {
-                completionHandler(TunnelFailure.missingProfile)
-                return
-            }
-            let profiles: [ServerProfile]
+            let profile: ServerProfile
             do {
-                profiles = try ProfileKeychain.read()
+                profile = try self.configuredProfile()
             } catch {
-                completionHandler(TunnelFailure.keychainUnavailable)
-                return
-            }
-            guard let profile = profiles.first(where: { $0.id == id }) else {
-                completionHandler(TunnelFailure.missingProfile)
+                completionHandler(error)
                 return
             }
 
@@ -54,6 +43,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
         }
+    }
+
+    private func configuredProfile() throws -> ServerProfile {
+        let configuration = protocolConfiguration
+        guard let id = TunnelConfiguration.profileID(in: configuration) else {
+            throw TunnelFailure.missingProfile
+        }
+        guard let profiles = try? ProfileKeychain.read() else { throw TunnelFailure.keychainUnavailable }
+        guard let profile = profiles.first(where: { $0.id == id }) else { throw TunnelFailure.missingProfile }
+        guard let providerID = Bundle.main.bundleIdentifier,
+              TunnelConfiguration.matches(configuration, profile: profile, providerID: providerID) else {
+            throw TunnelFailure.staleConfiguration
+        }
+        return profile
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
@@ -85,6 +88,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.end(attempt, because: .networkSettings)
                     return
                 }
+                // Settings and the app can both change the selected record
+                // while DNS, the probe or the system route request is pending.
+                do {
+                    let current = try self.configuredProfile()
+                    guard current.id == profile.id, current.revision == profile.revision else {
+                        throw TunnelFailure.staleConfiguration
+                    }
+                } catch {
+                    self.end(attempt, because: error as? TunnelFailure ?? .staleConfiguration)
+                    return
+                }
                 self.startPacketFlow(attempt, engine: engine)
                 attempt.complete(nil)
             }
@@ -104,34 +118,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         input.async {
             self.readerEngine = engine
-            self.requestPackets()
+            self.requestPackets(for: engine)
         }
     }
 
-    private func requestPackets() {
-        guard !readPending, let engine = readerEngine else { return }
-        readPending = true
+    // Start one chain per engine. An outstanding read from a stopped session
+    // must neither block the next engine nor rearm its own chain.
+    private func requestPackets(for engine: CoreEngine) {
         packetFlow.readPackets { [weak self, weak engine] packets, _ in
             guard let self else { return }
             self.input.async { [weak engine] in
-                self.readPending = false
-                // A read may complete after a stop or a new tunnel starts.
-                if let engine, self.readerEngine === engine {
-                    self.packetInput.send(packets, to: engine)
-                }
-                self.requestPackets()
+                guard let engine, self.readerEngine === engine else { return }
+                self.packetInput.send(packets, to: engine)
+                self.requestPackets(for: engine)
             }
         }
     }
 
     private func end(_ session: Session, because failure: TunnelFailure) {
         self.session = nil
-        input.async {
+        session.probe?.cancel()
+        session.sink?.invalidate()
+        // No task on the input queue waits on control. Drain it before
+        // closing the engine and acknowledging stop to Network Extension.
+        input.sync {
             self.readerEngine = nil
             self.packetInput.reset()
         }
-        session.probe?.cancel()
-        session.sink?.invalidate()
         session.engine?.close()
         session.complete(failure)
     }
@@ -157,8 +170,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
 // Confined to the input queue so its storage can be reused across reads.
 private final class PacketInput {
-    static let mtu = 1500
-    static let batchLimit = 16
+    static let mtu = PacketBatch.mtu
+    static let batchLimit = PacketBatch.limit
     private static let batchMinimum = 4
     private var batch = NSMutableData()
 
@@ -220,8 +233,6 @@ private final class Session {
 }
 
 private final class PacketSink: NSObject, CorePacketSinkProtocol {
-    private static let ipv4 = NSNumber(value: AF_INET)
-    private static let ipv6 = NSNumber(value: AF_INET6)
     private let flow: NEPacketTunnelFlow
     private let lock = NSLock()
     private var active = true
@@ -231,40 +242,10 @@ private final class PacketSink: NSObject, CorePacketSinkProtocol {
     }
 
     func writePackets(_ batch: Data?) -> Bool {
-        guard let batch, !batch.isEmpty,
-              batch.count <= PacketInput.batchLimit * (PacketInput.mtu + 2) else { return false }
-        // Go reuses the source buffer after this callback. The packet slices
-        // must retain Swift-owned storage if Network Extension retains them.
-        let owned = batch.withUnsafeBytes { bytes in
-            Data(bytes: bytes.baseAddress!, count: bytes.count)
-        }
-        var packets: [Data] = []
-        var families: [NSNumber] = []
-        packets.reserveCapacity(PacketInput.batchLimit)
-        families.reserveCapacity(PacketInput.batchLimit)
-        var index = owned.startIndex
-        while index < owned.endIndex {
-            guard owned.endIndex - index >= 2, packets.count < PacketInput.batchLimit else { return false }
-            let size = (Int(owned[index]) << 8) | Int(owned[index + 1])
-            index += 2
-            guard size > 0, size <= PacketInput.mtu, size <= owned.endIndex - index else { return false }
-            let next = index + size
-            switch owned[index] >> 4 {
-            case 4:
-                packets.append(owned[index..<next])
-                families.append(Self.ipv4)
-            case 6:
-                packets.append(owned[index..<next])
-                families.append(Self.ipv6)
-            default:
-                break
-            }
-            index = next
-        }
-        guard !packets.isEmpty else { return false }
+        guard let decoded = PacketBatch(batch) else { return false }
         lock.lock()
         defer { lock.unlock() }
-        return active && flow.writePackets(packets, withProtocols: families)
+        return active && flow.writePackets(decoded.packets, withProtocols: decoded.families)
     }
 
     func invalidate() {

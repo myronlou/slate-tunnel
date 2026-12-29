@@ -7,7 +7,7 @@ These are local Mac measurements. Battery use, sustained throughput, and memory 
 ## Energy design
 
 - Packet reads of four or more packets use a reusable mutable buffer in groups of up to 16. The typed Objective-C bridge lets Go borrow these bytes for the synchronous call. The extension rearms reads on the input queue and forwards packets as soon as they arrive. [Apple packet flow API](https://developer.apple.com/documentation/networkextension/nepackettunnelflow/readpackets%28completionhandler%3A%29)
-- The UDP relay encodes its destination once and encrypts and decrypts in its reusable I/O buffers. Each flow keeps one idle deadline and reschedules it when the deadline fires and traffic has continued. [Outline packet cipher API](https://github.com/OutlineFoundation/outline-sdk/blob/v0.1.0/transport/shadowsocks/packet.go)
+- The UDP relay encodes its destination once and reuses its I/O buffers. A read deadline controls idle expiry. A separate write deadline starts on the first valid reply and refreshes at most twice per idle interval to bound stalled delivery to the local stack. [Outline packet cipher API](https://github.com/OutlineFoundation/outline-sdk/blob/v0.1.0/transport/shadowsocks/packet.go)
 - TCP sockets to the proxy start keepalive probes after 60 seconds of inactivity. iOS limits the Go runtime to at most four workers before the userspace stack is created and uses a 24 MiB soft Go memory limit. [Go keepalive options](https://pkg.go.dev/net#KeepAliveConfig) · [Go GC memory limit](https://go.dev/doc/gc-guide)
 - Both Debug and Release compile the packet extension with Swift optimization enabled. The SwiftUI interface observes VPN events and publishes state when it changes.
 

@@ -5,7 +5,7 @@ import SwiftUI
 @MainActor
 final class VPNModel: ObservableObject {
     enum Status {
-        case disconnected, connecting, connected, reconnecting, disconnecting
+        case disconnected, connecting, connected, reconnecting, disconnecting, unknown
 
         var title: String {
             switch self {
@@ -14,6 +14,7 @@ final class VPNModel: ObservableObject {
             case .connected: "Connected"
             case .reconnecting: "Reconnecting"
             case .disconnecting: "Disconnecting"
+            case .unknown: "Status unknown"
             }
         }
 
@@ -22,7 +23,11 @@ final class VPNModel: ObservableObject {
         }
 
         func displayedID(selected: UUID?, active: UUID?) -> UUID? {
-            self == .disconnected ? selected : active
+            switch self {
+            case .unknown: nil
+            case .disconnected: selected
+            default: active
+            }
         }
     }
 
@@ -108,6 +113,11 @@ final class VPNModel: ObservableObject {
     }
 
     var canEditProfiles: Bool { profilesAvailable && !working && status == .disconnected }
+    var canStopUnverified: Bool {
+        guard status == .unknown else { return false }
+        let cached = state(of: manager?.connection.status)
+        return cached == .connected || cached == .connecting || cached == .reconnecting
+    }
 
     var supportsVPN: Bool {
         #if targetEnvironment(simulator)
@@ -132,12 +142,16 @@ final class VPNModel: ObservableObject {
             if profilesAvailable { profilesAvailable = false }
             if !profiles.isEmpty { profiles = [] }
             selectedID = nil
-            issue = error.localizedDescription
+            issue = ProfileKeychain.message(for: error) ?? "The saved servers could not be read."
         }
 
         guard supportsVPN else { return }
         do {
-            if request == nil { manager = try await storedManager() }
+            if request == nil {
+                manager = try await storedManager()
+                // Only a successful reload can clear an unverified state.
+                if status == .unknown { status = state(of: manager?.connection.status) }
+            }
             updateConnectionStatus()
         } catch {
             if issue == nil { issue = connectionMessage(error) }
@@ -151,6 +165,11 @@ final class VPNModel: ObservableObject {
 
     func save(_ profile: ServerProfile) throws {
         guard canEditProfiles else { throw TunnelFailure.busy }
+        // A Settings-initiated start can precede its main-queue notification.
+        if state(of: manager?.connection.status) != .disconnected {
+            updateConnectionStatus()
+            throw TunnelFailure.busy
+        }
         var updated = profiles
         if let index = updated.firstIndex(where: { $0.id == profile.id }) {
             updated[index] = profile
@@ -167,7 +186,8 @@ final class VPNModel: ObservableObject {
         working = true
         defer { working = false }
         do {
-            if supportsVPN, let stored = try await storedManager(), profileID(in: stored) == id {
+            if supportsVPN, let stored = try await storedManager(),
+               TunnelConfiguration.profileID(in: stored.protocolConfiguration) == id {
                 // Recheck because Settings can start the VPN while the app is open.
                 guard state(of: stored.connection.status) == .disconnected else {
                     manager = stored
@@ -199,20 +219,22 @@ final class VPNModel: ObservableObject {
             updateConnectionStatus()
             guard status == .disconnected else { return }
 
-            if !vpn.isEnabled || profileID(in: vpn) != profile.id || vpn.protocolConfiguration?.serverAddress != profile.host {
-                let configuration = NETunnelProviderProtocol()
-                configuration.providerBundleIdentifier = providerID
-                configuration.serverAddress = profile.host
-                configuration.providerConfiguration = [ProfileKeychain.profileIDKey: profile.id.uuidString]
-                vpn.protocolConfiguration = configuration
+            if !configured(vpn, for: profile) {
+                vpn.protocolConfiguration = TunnelConfiguration.make(for: profile, providerID: providerID)
                 vpn.localizedDescription = "Slate Tunnel"
                 vpn.isEnabled = true
+                vpn.isOnDemandEnabled = false
+                vpn.onDemandRules = nil
                 try await vpn.saveToPreferences()
-                try await vpn.loadFromPreferences()
+                do {
+                    try await vpn.loadFromPreferences()
+                } catch {
+                    markStatusUnknown()
+                    throw error
+                }
                 updateConnectionStatus()
                 guard status == .disconnected else { return }
-                guard vpn.isEnabled, profileID(in: vpn) == profile.id,
-                      vpn.protocolConfiguration?.serverAddress == profile.host else {
+                guard configured(vpn, for: profile) else {
                     issue = "The VPN configuration changed. Select the server and try again."
                     return
                 }
@@ -238,13 +260,19 @@ final class VPNModel: ObservableObject {
             }
         } catch {
             finishRequest()
-            status = state(of: manager?.connection.status)
+            if status != .unknown { status = state(of: manager?.connection.status) }
             issue = connectionMessage(error)
         }
     }
 
     func disconnect() {
-        guard !working, status == .connected || status == .connecting || status == .reconnecting else { return }
+        guard !working else { return }
+        if canStopUnverified {
+            manager?.connection.stopVPNTunnel()
+            Task { await refresh() }
+            return
+        }
+        guard status == .connected || status == .connecting || status == .reconnecting else { return }
         requestStop()
     }
 
@@ -270,6 +298,7 @@ final class VPNModel: ObservableObject {
     }
 
     func updateConnectionStatus(changedConnection: NEVPNConnection? = nil) {
+        guard status != .unknown else { return }
         let previous = status
         let connection = manager?.connection
         if let changedConnection, changedConnection !== connection { return }
@@ -288,12 +317,18 @@ final class VPNModel: ObservableObject {
                 finishRequest()
             }
         }
-        let updatedID = manager.flatMap(profileID(in:))
+        // Do not display the edited server as the peer of a previous session.
+        let updatedID = manager.flatMap { vpn -> UUID? in
+            guard let id = TunnelConfiguration.profileID(in: vpn.protocolConfiguration),
+                  let profile = profiles.first(where: { $0.id == id }),
+                  configured(vpn, for: profile) else { return nil }
+            return id
+        }
         if activeID != updatedID { activeID = updatedID }
         if status != updated { status = updated }
 
         if updated != .disconnected { disconnectError?.cancel() }
-        if updated == .disconnected && previous != .disconnected {
+        if updated == .disconnected && previous != .disconnected && previous != .unknown {
             let intentional = userStopped
             userStopped = false
             if !intentional, let connection {
@@ -336,14 +371,30 @@ final class VPNModel: ObservableObject {
     }
 
     private func storedManager() async throws -> NETunnelProviderManager? {
-        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-        return managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == providerID }
+        do {
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            let owned = managers.filter {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == providerID
+            }
+            // A restored or duplicated configuration must not hide an active
+            // connection behind the first disconnected entry.
+            return owned.first { state(of: $0.connection.status) != .disconnected } ?? owned.first
+        } catch {
+            markStatusUnknown()
+            throw error
+        }
     }
 
-    private func profileID(in manager: NETunnelProviderManager) -> UUID? {
-        let configuration = manager.protocolConfiguration as? NETunnelProviderProtocol
-        let id = configuration?.providerConfiguration?[ProfileKeychain.profileIDKey] as? String
-        return id.flatMap(UUID.init(uuidString:))
+    func markStatusUnknown() {
+        // Keep the cached connection available for a stop request only.
+        activeID = nil
+        status = .unknown
+        disconnectError?.cancel()
+    }
+
+    private func configured(_ manager: NETunnelProviderManager, for profile: ServerProfile) -> Bool {
+        manager.isEnabled && !manager.isOnDemandEnabled && (manager.onDemandRules?.isEmpty ?? true)
+            && TunnelConfiguration.matches(manager.protocolConfiguration, profile: profile, providerID: providerID)
     }
 
     private func state(of value: NEVPNStatus?) -> Status {
@@ -352,11 +403,13 @@ final class VPNModel: ObservableObject {
         case .connected: .connected
         case .reasserting: .reconnecting
         case .disconnecting: .disconnecting
-        default: .disconnected
+        case .disconnected, .invalid, nil: .disconnected
+        @unknown default: .unknown
         }
     }
 
-    private func connectionMessage(_ error: Error) -> String {
+    func connectionMessage(_ error: Error) -> String {
+        if let message = ProfileKeychain.message(for: error) { return message }
         let failure = error as NSError
         if failure.domain == TunnelFailure.errorDomain, let reason = TunnelFailure(rawValue: failure.code) {
             return reason.message
@@ -364,6 +417,7 @@ final class VPNModel: ObservableObject {
         if failure.domain == NEVPNErrorDomain, failure.code == NEVPNError.configurationReadWriteFailed.rawValue {
             return "iOS could not save or read the VPN. Allow VPN configuration when prompted and check Network Extension signing in Xcode."
         }
-        return failure.localizedDescription
+        // Errors returned by other processes can include configuration details.
+        return "iOS could not complete the VPN request. Check VPN status in Settings and try again."
     }
 }
